@@ -80,6 +80,16 @@ describe('intake', () => {
     expect(h.repo.triggers.disposition('2')?.filtered).toEqual({ code: 'chat not allowed' })
     expect(h.repo.threads.get('chat:t1')?.pending).toEqual(['1'])
   })
+  it('stores one Trigger when the same id is delivered twice concurrently (S3: 并发同 Trigger id 只存一次)', () => {
+    const h = harness()
+    const results = [h.engine.receive(trigger('7')), h.engine.receive(trigger('7'))]
+    expect(results.sort()).toEqual(['duplicate', 'stored'])
+    expect(h.repo.triggers.get('7')).toBeTruthy()
+    h.pump()
+    // One stored trigger queues one eval, not two; the second delivery never reached the queue.
+    expect(h.requests).toHaveLength(1)
+  })
+
   it('records correlation for a trigger on several threads and evaluates only on the primary one', () => {
     const h = harness()
     h.engine.receive(trigger('1', { threads: [{ source: 'gh', id: 'pr-7' }, { source: 'gh', id: 'run-9' }] }))
