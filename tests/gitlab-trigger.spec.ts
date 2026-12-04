@@ -48,6 +48,14 @@ describe('GitLab Triggers', () => {
     expect(gitlabAddress('https://gitlab.com/other/app/-/issues/7', 'https://gitlab.example.com', 'group/app')).toBeUndefined()
   })
 
+  it('marks a bot-authored labelled Issue as not human, so its label can only make an inferred candidate (S3: 机器人不能靠自己打标签)', () => {
+    const trigger = issueTrigger({ ...item, author: user('project_42_bot', true) }, 'agent-bot')
+    expect(trigger.human).toBe(false)
+    expect(trigger.actor).toEqual({ source: SOURCE, id: 'project_42_bot' })
+    // The label still rides along as metadata for the admission table, but the actor is automated.
+    expect(trigger.meta).toMatchObject({ labels: ['agent-ready'] })
+  })
+
   it('recognizes people, bot users and mentions with GitLab usernames', () => {
     expect(isHumanUser(user('alice'))).toBe(true)
     expect(isHumanUser(user('project_42_bot', true))).toBe(false)
