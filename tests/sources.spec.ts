@@ -9,6 +9,7 @@ import { commentTrigger, githubAddress, githubChannel, issueTrigger, type Github
 import { claimPull, observePull, pullEndNotices, pullOf, ticketBranch, type Pull } from '../src/sources/github-pull.ts'
 import { ciCounts, ciFact, ciSummary } from '../src/sources/github-read.ts'
 import { apply as applyGithub, githubKind, pollFailure, pollRound } from '../src/sources/github.ts'
+import { apply as applyGitlab } from '../src/sources/gitlab.ts'
 import { pollThreads as pollGithubThreads } from '../src/sources/github.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
 import { cursorAt, POLL_HORIZON_MS } from '../src/sources/poll.ts'
@@ -1466,5 +1467,31 @@ describe('observing the GitHub repository', () => {
       meta: { ci: true, branch: 'main', sha: 'bbb2222' }, url: 'https://github.com/acme/widgets/commit/bbb2222' })
     expect(h.receive.mock.calls[0]![0].text).toContain('Read github/commits/bbb2222/checks for every check.')
     h.store.close()
+  })
+})
+
+describe('gitlab source health (S3: 配置缺失要失败可见，且不接单)', () => {
+  it('reports setup pending and source-off health without reading anything', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const start = async (overrides: Partial<SourceContextDeps>, gitlab: { enabled: boolean; config: Record<string, unknown> }) => {
+        const board = new HealthBoard()
+        const settings = SettingsSchema.parse({ sources: { gitlab } })
+        const sources = new SourceRegistry(() => settings, board)
+        healthOf.set(sources, board)
+        const value = host({ sources, ...overrides })
+        const disposers: (() => unknown)[] = []
+        applyGitlab({ orchestrator: value, effect: (effect: () => () => unknown) => { disposers.push(effect()) } } as never)
+        return { value, stop: async () => { for (const dispose of disposers) await dispose(); value.store.close() } }
+      }
+      const pending = await start({ configured: () => false }, { enabled: true, config: {} })
+      await vi.waitFor(() => expect(pending.value.health.gitlab).toMatchObject({ state: 'paused', code: 'setupPending' }))
+      await pending.stop()
+      const off = await start({}, { enabled: false, config: {} })
+      await vi.waitFor(() => expect(off.value.health.gitlab).toMatchObject({ state: 'paused', code: 'sourceOff' }))
+      await off.stop()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

@@ -59,6 +59,50 @@ describe('GitLab polling round', () => {
   })
 })
 
+describe('GitLab lookback window', () => {
+  it('takes in a mention behind the poll clock while it is within the lookback, and not twice (S3: 游标越过后迟到的 @)', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      const T0 = new Date('2026-12-04T10:00:00Z').getTime()
+      vi.setSystemTime(T0)
+      const late = { ...issue, created_at: '2026-12-04T09:55:00Z', updated_at: '2026-12-04T09:55:00Z' }
+      let notes: unknown[] = []
+      const received: Trigger[] = []
+      const state = new Map<string, unknown>()
+      const commands = {
+        withSignal: () => commands,
+        gitlabPages: vi.fn(async (_schema: unknown, path: string) => path.startsWith('issues?') ? [late] : path.includes('/notes') ? notes : []),
+        gitlabRootPages: vi.fn(async () => []),
+        gitlab: vi.fn(),
+      } as unknown as Commands
+      const ctx = { deployment, commands, ready: Promise.resolve(), configured: () => true, config: () => config,
+        receive: async (trigger: Trigger) => { received.push(trigger); return 'stored' }, atomic: (work: () => unknown) => work(),
+        state: { get: (key: string) => state.get(key), set: (key: string, value: unknown) => { value === undefined ? state.delete(key) : state.set(key, value) }, keys: () => [] },
+        threads: { subscribed: () => [], patch: vi.fn(), get: () => undefined }, tickets: { open: () => [], get: () => undefined, bindThread: vi.fn(), threadClosed: vi.fn() },
+        triggers: { get: () => undefined, latest: () => undefined }, report: vi.fn(), notify: vi.fn(), problem: undefined } as unknown as SourceContext
+      // Round 1 at T0: the Issue is new; its notes page is empty (the mention is not visible yet).
+      const first = await pollRound(ctx, new AbortController().signal)
+      expect(first.received).toBe(1)
+      // The mention was written 30s before T0 — behind round 1's poll clock, within the 900s lookback the cursor trails by.
+      vi.setSystemTime(T0 + 60_000)
+      notes = [note(9, '2026-12-04T09:59:30Z', { body: '@agent-bot late arrival' })]
+      const second = await pollRound(ctx, new AbortController().signal)
+      // The stream re-reads the Issue (its updated_at is still inside the window; production deduplicates by
+      // Trigger id) and takes in the late note: the round's new arrival is the note behind the poll clock.
+      expect(second.received).toBe(2)
+      expect(received.at(-1)!.text).toContain('@agent-bot late arrival')
+      // A third round re-reads the same window; the note Trigger has a deterministic id, so it arrives once.
+      vi.setSystemTime(T0 + 120_000)
+      await pollRound(ctx, new AbortController().signal)
+      const noteTriggers = received.filter(item => item.meta?.event === 'note')
+      expect(noteTriggers).toHaveLength(2)
+      expect(new Set(noteTriggers.map(item => item.id)).size).toBe(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
 describe('GitLab approval polling', () => {
   const approver = (username: string, id: number) => ({ id, username, bot: false })
   const mr = { iid: 12, web_url: 'https://gitlab.example.com/group/app/-/merge_requests/12' } as Parameters<typeof pollApprovals>[3]

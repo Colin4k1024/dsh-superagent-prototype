@@ -40,3 +40,30 @@ it('keeps a message for a Source that is not installed waiting, and sends it onc
   await at(5000)
   expect([h.runtime.outbox.status('waiting'), sent.map(message => message.id)]).toEqual(['sent', ['waiting']])
 })
+
+it('keeps a receipt pending when its send fails, so an unknown outcome is never auto-success, and delivers it on the next try (S4: 结果未知记 UNKNOWN，先查 receipt 再决定)', async () => {
+  const lark = vi.mocked(Commands.prototype.lark)
+  const message: OutboundMessage = { id: 'unknown-1', channel: feishu('1', 'x').channel!, text: '已完成。', kind: 'reply' }
+  lark.mockImplementationOnce(async () => { throw new Error('gateway timeout') })
+  h.runtime.outbox.send(message)
+  await h.runtime.sendReplies()
+  // The send timed out with an unknown outcome: the receipt stays pending (the record of UNKNOWN), never auto-sent.
+  expect(h.runtime.outbox.status('unknown-1')).toBe('pending')
+  // The next retry round (the reply effect's 5s backoff) consults the receipt and delivers again;
+  // the record settles only on a known result.
+  await at(5000)
+  expect(h.runtime.outbox.status('unknown-1')).toBe('sent')
+  expect(JSON.stringify(lark.mock.calls)).toContain('已完成。')
+})
+
+it('records one receipt for a duplicate message id, so the comment is sent once (S4: 评论 receipt 已存在时不第二次发送)', async () => {
+  const lark = vi.mocked(Commands.prototype.lark)
+  lark.mockClear()
+  const message: OutboundMessage = { id: 'once-1', channel: feishu('1', 'x').channel!, text: '评论一次。', kind: 'reply' }
+  h.runtime.outbox.send(message)
+  // A retry of the same message id (result unknown, worker sent it again) records no second receipt.
+  h.runtime.outbox.send({ ...message, text: '评论一次。' })
+  await h.runtime.pump(); await h.runtime.sendReplies()
+  expect(h.runtime.outbox.status('once-1')).toBe('sent')
+  expect(lark.mock.calls.filter(args => JSON.stringify(args).includes('评论一次。'))).toHaveLength(1)
+})

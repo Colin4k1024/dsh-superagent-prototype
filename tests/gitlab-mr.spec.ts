@@ -2,7 +2,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { ChangeSnapshot } from '../src/sources/forge.ts'
 import type { SourceContext } from '../src/sources/host.ts'
-import { claimChange, observeChange, readChange, snapshotOf, terminalNotices } from '../src/sources/gitlab-mr.ts'
+import { claimChange, mergeChange, observeChange, readChange, snapshotOf, terminalNotices } from '../src/sources/gitlab-mr.ts'
 import type { Ticket, Trigger } from '../src/core/index.ts'
 import { testDeployment } from './fixtures/deployment.ts'
 
@@ -39,6 +39,26 @@ describe('GitLab merge request binding', () => {
     const unrelated = host([{ ...t, origin: { triggerId: 'other', triggerIds: ['other'] } } as Ticket])
     expect(claimChange(unrelated.ctx, t.id, change({ headBranch: 'agent/other' }))).toContain('does not belong')
   })
+  it('re-claims the same MR for the same ticket after a recovery, binding the same Thread once more (S4: 同一 Ticket 两次恢复一个 MR 幂等键)', () => {
+    const t = ticket(); const { ctx, bind } = host([t])
+    // First claim (the worker opened the MR and reported it); a crash and recovery claims again.
+    expect(claimChange(ctx, t.id, change({ headBranch: 'agent/fix' }))).toBeUndefined()
+    expect(claimChange(ctx, t.id, change({ headBranch: 'agent/fix' }))).toBeUndefined()
+    expect(bind).toHaveBeenCalledTimes(2)
+    // Both bindings name the same MR Thread — the idempotency key is the ticket's branch/MR identity, not the attempt.
+    expect(bind.mock.calls.every(call => JSON.stringify(call[1]) === JSON.stringify({ source: 'gitlab', id: 'mr:7' }))).toBe(true)
+  })
+
+  it('refuses a worker merge when the host merge CLI is not configured: a person must merge (S4: worker 试图合并被拒绝)', async () => {
+    // The deployment has no mergeCli: the merge tool path throws before any merge API call.
+    const bare = testDeployment({ github: { cli: '', login: '', noreply: '' },
+      forge: { kind: 'gitlab', repository: 'group/app', cli: '/opt/glab', login: 'agent-bot', commitEmail: '', host: 'https://gitlab.example.com', projectId: 42 },
+      gitlab: { host: 'https://gitlab.example.com', project: 'group/app', projectId: 42, cli: '/opt/glab', login: 'agent-bot', commitEmail: '' } })
+    expect(bare.gitlab?.mergeCli).toBeUndefined()
+    const ctx = host([ticket()]).ctx
+    await expect(mergeChange(ctx as never, change())).rejects.toThrow('a person must merge this MR')
+  })
+
   it('refuses an MR already bound to another open ticket', () => {
     const other = ticket({ id: 't2', follows: [{ thread: 'gitlab:mr:7', own: true }] })
     const t = ticket({ id: 't1' }); const { ctx } = host([t, other])
