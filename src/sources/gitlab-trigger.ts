@@ -102,6 +102,38 @@ export function issueTrigger(issue: GitlabIssue, agent: string): Trigger {
     meta: { item: 'issue', iid: issue.iid, event: 'body', labels: labelsOf(issue) } }
 }
 
+/**
+ * S6 试点暴露的缺陷修复（s04795/hcode#181）：草稿 Issue/MR 创建时不带
+ * autoLabel——body trigger 已入库（labels=[]，eval 不接）；之后人批准打标签，
+ * poll 不再为旧 item 重发 body trigger（created_at < since），且 intake 对
+ * 同 id trigger 直接 duplicate——批准后永远不接单。
+ *
+ * 修复：autoLabel 命中的 item 额外发一个独立的「标签批准 trigger」，id 按
+ * 命中标签名单派生（内容寻址）——
+ * - 重复 poll：同 id → intake duplicate，不重复 eval、不二单（I01/I09）；
+ * - **双单防线在调用方（grok 复审整改）**：本轮已发 body trigger 的新 item
+ *   不再发本 trigger（poll 侧按 created_at < since 抑制）——body+labels
+ *   同 thread 串行 eval 时 acceptedBefore 门按 triggerIds 建映射、跨 id 不
+ *   生效，不能依赖它防双单；抑制后同轮同 item 至多一个候选 trigger；
+ * - 标签被移除再加回：名单相同 → 同 id duplicate（不复活已终态 Ticket，
+ *   复活语义归 intake 的 resumes 规则，不在本触发器发明新路径）。
+ * actor/human 沿用 item 作者判据（与 body trigger 同——bot 作者的带标签
+ * item 依旧 human:false，I03）。at 取 updated_at（批准时刻的最近似事实）。
+ */
+export function labelApprovalTrigger(
+  item: GitlabIssue | GitlabMergeRequest,
+  kind: ItemKind,
+  agent: string,
+  autoLabels: readonly string[],
+): Trigger | undefined {
+  const approved = labelsOf(item).filter((label) => autoLabels.includes(label)).sort()
+  if (approved.length === 0) return undefined
+  const base = kind === 'issue' ? issueTrigger(item, agent) : mergeRequestTrigger(item, agent)
+  return { ...base, id: key('gitlab-item-autolabel', kind, String(item.iid), approved.join(',')),
+    at: item.updated_at ?? item.created_at,
+    meta: { ...base.meta, event: 'labels' } }
+}
+
 /** A newly opened merge request's title and description. */
 export function mergeRequestTrigger(mr: GitlabMergeRequest, agent: string): Trigger {
   const body = mr.description ?? ''
