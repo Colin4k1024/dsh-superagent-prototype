@@ -111,8 +111,10 @@ export function issueTrigger(issue: GitlabIssue, agent: string): Trigger {
  * 修复：autoLabel 命中的 item 额外发一个独立的「标签批准 trigger」，id 按
  * 命中标签名单派生（内容寻址）——
  * - 重复 poll：同 id → intake duplicate，不重复 eval、不二单（I01/I09）；
- * - 创建时即带标签：body trigger 与本 trigger 同 thread 先后 eval，第二个
- *   由 evals.decide 的 acceptedBefore 门拒绝（同 thread 最多一张活 Ticket）；
+ * - **双单防线在调用方（grok 复审整改）**：本轮已发 body trigger 的新 item
+ *   不再发本 trigger（poll 侧按 created_at < since 抑制）——body+labels
+ *   同 thread 串行 eval 时 acceptedBefore 门按 triggerIds 建映射、跨 id 不
+ *   生效，不能依赖它防双单；抑制后同轮同 item 至多一个候选 trigger；
  * - 标签被移除再加回：名单相同 → 同 id duplicate（不复活已终态 Ticket，
  *   复活语义归 intake 的 resumes 规则，不在本触发器发明新路径）。
  * actor/human 沿用 item 作者判据（与 body trigger 同——bot 作者的带标签

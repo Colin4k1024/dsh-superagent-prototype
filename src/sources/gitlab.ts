@@ -194,10 +194,14 @@ async function pollRepository(ctx: SourceContext, commands: SourceContext['comma
       if (issue.author.username !== agent && Date.parse(issue.created_at) >= Date.parse(since)) {
         await ctx.receive(issueTrigger(issue, agent)); round.received += 1
       }
-      // S6 修复（hcode#181）：草稿后打标签的批准路径——autoLabel 命中的 item
-      // 额外发标签批准 trigger（id 内容寻址，intake 幂等去重；重复 poll 不二单）。
-      const labelApproval = labelApprovalTrigger(issue, 'issue', agent, config.autoLabels)
-      if (labelApproval) { await ctx.receive(labelApproval); round.received += 1 }
+      // S6 修复（hcode#181）：草稿后打标签的批准路径——autoLabel 命中的旧 item
+      //（本轮未发 body trigger）才发标签批准 trigger。grok 复审整改：新 item
+      // 本轮已发 body 时抑制 labels——否则同 thread 双 trigger 拆成串行 eval，
+      // acceptedBefore 门按 triggerIds 建映射、跨 id 不生效，有双 ticket 风险。
+      if (Date.parse(issue.created_at) < Date.parse(since)) {
+        const labelApproval = labelApprovalTrigger(issue, 'issue', agent, config.autoLabels)
+        if (labelApproval) { await ctx.receive(labelApproval); round.received += 1 }
+      }
       await intakeNotes(ctx, commands, 'issue', issue.iid, issue.web_url, round, lookback)
     }
     ctx.state.set(KV.gitlab.stream('issues'), { since: cursorAt(round.started, lookback), started: stored?.started ?? {} })
@@ -210,9 +214,12 @@ async function pollRepository(ctx: SourceContext, commands: SourceContext['comma
       if (mr.author.username !== agent && Date.parse(mr.created_at) >= Date.parse(since)) {
         await ctx.receive(mergeRequestTrigger(mr, agent)); round.received += 1
       }
-      // 同 S6 修复：MR 的后打标签批准路径（与 issue 对称）。
-      const labelApproval = labelApprovalTrigger(mr, 'mr', agent, config.autoLabels)
-      if (labelApproval) { await ctx.receive(labelApproval); round.received += 1 }
+      // 同 S6 修复 + 抑制：MR 的后打标签批准路径（与 issue 对称；本轮已发
+      // body 的新 item 不再发 labels）。
+      if (Date.parse(mr.created_at) < Date.parse(since)) {
+        const labelApproval = labelApprovalTrigger(mr, 'mr', agent, config.autoLabels)
+        if (labelApproval) { await ctx.receive(labelApproval); round.received += 1 }
+      }
       await intakeNotes(ctx, commands, 'mr', mr.iid, mr.web_url, round, lookback)
       await observeChange(ctx, snapshotOf(mr, ctx.deployment))
     }
