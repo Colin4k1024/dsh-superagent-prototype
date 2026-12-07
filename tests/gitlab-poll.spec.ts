@@ -50,12 +50,78 @@ describe('GitLab polling round', () => {
       threads: { subscribed: () => [], patch: vi.fn(), get: () => undefined }, tickets: { open: () => [], get: () => undefined, bindThread: vi.fn(), threadClosed: vi.fn() },
       triggers: { get: () => undefined, latest: () => undefined }, report: vi.fn(), notify: vi.fn(), problem: undefined } as unknown as SourceContext
     const round = await pollRound(ctx, new AbortController().signal)
-    expect(round.received).toBe(2)
-    expect(received.map(item => item.threads[0]!.id)).toEqual(['issue:7', 'issue:7'])
+    // S6 修复（hcode#181）：带 autoLabel 的 item 除 body trigger 外还发标签批准
+    // trigger（event=labels，id 内容寻址）——body + labels + note = 3。
+    expect(round.received).toBe(3)
+    expect(received.map(item => item.threads[0]!.id)).toEqual(['issue:7', 'issue:7', 'issue:7'])
+    expect(received.map(item => item.meta?.['event'])).toEqual(['body', 'labels', 'note'])
     expect(state.has(KV.gitlab.cursor('gitlab:issue:7'))).toBe(true)
     // The second round reads the same page; deterministic Trigger ids make receive a no-op in production, so the test's collector sees them again.
     await pollRound(ctx, new AbortController().signal)
-    expect(received).toHaveLength(4)
+    expect(received).toHaveLength(6)
+    // 标签批准 trigger 的 id 跨轮稳定（intake 按 id 去重 = 不二单的关键）。
+    expect(received[1]!.id).toBe(received[4]!.id)
+  })
+
+  it('S6 草稿→批准：创建时无标签只发 body；后打标签（created_at < since）仍发标签批准 trigger 接单', async () => {
+    // hcode#181 实证缺陷：草稿无标签 → body trigger 入库（eval 不接）；批准后
+    // created_at < since 不再重发 body，intake 对同 id duplicate——修复前永远
+    // 不接单。本用例固定：第二轮（旧 item + 新标签）必须发出 event=labels 的
+    // 新 id trigger。
+    const received: Trigger[] = []
+    const state = new Map<string, unknown>()
+    // created_at 需落在首轮 lookback 窗口内（否则 body trigger 本就不发）
+    const createdAt = new Date().toISOString()
+    const approvedAt = new Date(Date.now() + 120_000).toISOString()
+    const draft: typeof issue = { ...issue, iid: 55, labels: [], created_at: createdAt, updated_at: createdAt }
+    const approved = { ...draft, labels: ['agent-ready'], updated_at: approvedAt }
+    let current = draft
+    const commands = {
+      withSignal: () => commands,
+      gitlabPages: vi.fn(async (_schema: unknown, path: string) => path.startsWith('issues?') ? [current] : []),
+      gitlabRootPages: vi.fn(async () => []),
+      gitlab: vi.fn(),
+    } as unknown as Commands
+    const ctx = { deployment, commands, ready: Promise.resolve(), configured: () => true, config: () => config,
+      receive: async (trigger: Trigger) => { received.push(trigger); return 'stored' }, atomic: (work: () => unknown) => work(),
+      state: { get: (key: string) => state.get(key), set: (key: string, value: unknown) => { value === undefined ? state.delete(key) : state.set(key, value) }, keys: () => [] },
+      threads: { subscribed: () => [], patch: vi.fn(), get: () => undefined }, tickets: { open: () => [], get: () => undefined, bindThread: vi.fn(), threadClosed: vi.fn() },
+      triggers: { get: () => undefined, latest: () => undefined }, report: vi.fn(), notify: vi.fn(), problem: undefined } as unknown as SourceContext
+    await pollRound(ctx, new AbortController().signal)
+    expect(received.map(item => item.meta?.['event']), '草稿轮：只有 body trigger（无标签批准）').toEqual(['body'])
+    const bodyId = received[0]!.id
+    current = approved
+    await pollRound(ctx, new AbortController().signal)
+    const labelTriggers = received.filter(item => item.meta?.['event'] === 'labels')
+    expect(labelTriggers, '批准轮：旧 item 也发标签批准 trigger').toHaveLength(1)
+    expect(labelTriggers[0]!.id, '标签批准 trigger 有独立 id（不被 body 的 intake 去重吞掉）').not.toBe(bodyId)
+    expect(labelTriggers[0]!.at, 'at 取 updated_at（批准时刻近似）').toBe(approvedAt)
+    expect(labelTriggers[0]!.human, '真人作者——可进 eval 接单').toBe(true)
+    expect(labelTriggers[0]!.meta?.['labels']).toEqual(['agent-ready'])
+    // 第三轮：标签未变 → 同 id（生产 intake duplicate，不重复接单）
+    await pollRound(ctx, new AbortController().signal)
+    const allLabelTriggers = received.filter(item => item.meta?.['event'] === 'labels')
+    expect(allLabelTriggers, '第二、三轮各发一次（采集器可见；生产 intake 去重）').toHaveLength(2)
+    expect(allLabelTriggers[1]!.id, '同 id = 幂等键稳定').toBe(labelTriggers[0]!.id)
+  })
+
+  it('S6：bot 作者的带标签 Issue 的标签批准 trigger 依旧 human:false（I03 不被标签绕过）', async () => {
+    const botIssue = { ...issue, author: { id: 99, username: 'project_42_bot_abc', bot: true } }
+    const { labelApprovalTrigger } = await import('../src/sources/gitlab-trigger.ts')
+    const trigger = labelApprovalTrigger(botIssue, 'issue', 'agent-bot', ['agent-ready'])
+    expect(trigger).toBeDefined()
+    expect(trigger!.human, 'bot 作者 → human:false（eval 不接，与 body trigger 同判据）').toBe(false)
+  })
+
+  it('S6：无 autoLabel 命中不发标签批准 trigger；MR 对称路径同语义', async () => {
+    const { labelApprovalTrigger } = await import('../src/sources/gitlab-trigger.ts')
+    expect(labelApprovalTrigger({ ...issue, labels: ['docs'] }, 'issue', 'agent-bot', ['agent-ready'])).toBeUndefined()
+    expect(labelApprovalTrigger({ ...issue, labels: [] }, 'issue', 'agent-bot', ['agent-ready'])).toBeUndefined()
+    const mr = { ...issue, source_branch: 'feat/x', target_branch: 'main', labels: ['agent-ready'] }
+    const mrTrigger = labelApprovalTrigger(mr, 'mr', 'agent-bot', ['agent-ready'])
+    expect(mrTrigger).toBeDefined()
+    expect(mrTrigger!.threads[0]!.id).toBe('mr:7')
+    expect(mrTrigger!.meta?.['event']).toBe('labels')
   })
 })
 
